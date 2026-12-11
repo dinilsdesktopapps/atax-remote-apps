@@ -1,0 +1,96 @@
+name: Build and Release ATAX Remote Apps
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.1.0)'
+        required: true
+        default: 'v1.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Universal ATAX Remote.app (arm64 + x86_64)
+        env:
+          ATAX_UNIVERSAL_MACOS: "1"
+        run: |
+          chmod +x macos/install-macos-menubar.sh
+          ./macos/install-macos-menubar.sh --bundle-only "$PWD/dist"
+          ls -la dist/
+          file "dist/ATAX Remote.app/Contents/MacOS/ATAXRemoteMenuBar"
+          ditto -c -k --sequesterRsrc --keepParent "dist/ATAX Remote.app" "dist/ATAX-Remote-macOS.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-bundle
+          path: dist/ATAX-Remote-macOS.zip
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Android project present
+        id: check
+        run: |
+          if [ -f android-worker/gradlew ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up JDK 17
+        if: steps.check.outputs.present == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Build Android APK
+        if: steps.check.outputs.present == 'true'
+        working-directory: android-worker
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          mkdir -p ../dist-android
+          cp app/build/outputs/apk/debug/app-debug.apk ../dist-android/ATAX-Remote-Android.apk
+      - name: Upload Android APK
+        if: steps.check.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist-android/ATAX-Remote-Android.apk
+
+  publish-release:
+    needs: [build-macos, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-bundle
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: android-apk
+          path: release-assets
+      - name: Copy CLI installer
+        run: |
+          cp cli/install-atax-remote.sh release-assets/install-atax-remote.sh
+          ls -lh release-assets/
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || 'v1.1.0' }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "ATAX Remote $TAG" \
+              --notes "Official ATAX Remote desktop & mobile binaries: Universal macOS Menu Bar app (ATAX Remote.app), Android APK, and Linux/CLI installer." \
+              --latest
+          fi
